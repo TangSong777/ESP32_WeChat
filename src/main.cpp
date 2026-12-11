@@ -1,10 +1,12 @@
 #include <Arduino.h>
 #include <Ticker.h>
-#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include "DeviceNetwork.h"
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <ArduinoMqttClient.h>
 #include <Temperature_LM75_Derived.h>
+#include <sys/time.h>
 #include <time.h>
 #include <NTPClient.h>
 #include <WiFiUdp.h>
@@ -33,7 +35,7 @@
 #define LM75_SCL 17
 #define LM75_SDA 18
 
-WiFiClient wifiClient;
+WiFiClientSecure wifiClient;
 MqttClient mqttClient(wifiClient);
 
 WiFiUDP ntpUDP;
@@ -59,16 +61,13 @@ uint8_t progressBar_num = 0;
 
 float Temp = 0.0;
 
-const char *wifi_ssid = "";
-const char *wifi_password = "";
 
 String week = "";      // 定义字符串变量 week，存放星期信息
 time_t t;              // 定义 time_t 类型变量，存放时间戳
 struct tm *current_tm; // 定义 tm 类型变量，存放分解后的时间信息
 
-const char broker[] = "";
-int port = 1883;
-const char outTopic[] = "";
+
+constexpr auto& outTopic = DeviceNetwork::MqttTopic;
 const long interval = 1000;
 unsigned long previousMillis = 0;
 String inputString = "";
@@ -101,7 +100,7 @@ void setup()
     pinMode(BEEP_Pin, OUTPUT); // 初始化BEEP引脚
     digitalWrite(BEEP_Pin, LOW);
 
-    WiFi.begin(wifi_ssid, wifi_password);
+    DeviceNetwork::startWifi();
     // smartConfig();
     delay(2000);
 
@@ -133,7 +132,7 @@ void loop()
         ifRing = true;
         ring_index = 0;
     }
-    if (WiFi.status() == WL_CONNECTED)
+    if (mqttClient.connected())
         mqttClient.poll(); // 保持连接
 
     if (ifSendData)
@@ -297,20 +296,21 @@ void clocktimeUpdate()
 }
 void mqtt_init()
 {
-    mqttClient.setId("");
-    mqttClient.setUsernamePassword("", "");
-
-    if (!mqttClient.connect(broker, port))
-    {
-        Serial.print("MQTT connection failed! Error code = ");
-        Serial.println(mqttClient.connectError());
-        while (1)
-            ;
-    }
-    mqttClient.onMessage(mqtt_getData);
+    using namespace DeviceNetwork;
+    if (!MqttHost[0] || !MqttRootCa[0] || !MqttTopic[0]) return;
+    const auto epoch = timeClient.getEpochTime() - (8 * 3600);
+    if (epoch < 1704067200UL) return;
+    timeval now = {static_cast<time_t>(epoch), 0};
+    settimeofday(&now, nullptr);
+    wifiClient.setCACert(MqttRootCa);
+    if (MqttClientId[0]) mqttClient.setId(MqttClientId);
+    if (MqttUser[0]) mqttClient.setUsernamePassword(MqttUser, MqttPassword);
+    if (mqttClient.connect(MqttHost, MqttPort))
+        mqttClient.onMessage(mqtt_getData);
 }
 void mqtt_sendData()
 {
+    if (!mqttClient.connected()) return;
     unsigned long currentMillis = millis();
 
     if (currentMillis - previousMillis >= interval)
@@ -335,8 +335,6 @@ void mqtt_sendData()
         serializeJson(json_msg, payload);
 
         Serial.print("Sending message to topic: ");
-        Serial.println(outTopic);
-        Serial.println(payload);
 
         bool retained = false;
         int qos = 1;
@@ -505,12 +503,10 @@ void smartConfig()
         Serial.print(">");
         digitalWrite(LED0_Pin, !digitalRead(LED0_Pin));
         delay(500);
-        // 如果连接成功后就打印出连接的WIFI信息
+        // 连接成功后退出配网
         if (WiFi.smartConfigDone())
         {
             Serial.println("\r\nSmartConfig Success");
-            Serial.printf("SSID:%s\r\n", WiFi.SSID().c_str());
-            Serial.printf("PW:%s\r\n", WiFi.psk().c_str()); // 打印出密码
             break;
         }
     }
